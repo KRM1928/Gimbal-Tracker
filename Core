@@ -1,0 +1,153 @@
+import cv2
+import numpy as np
+
+cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+
+orb = cv2.ORB_create(800)
+bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+kalman = cv2.KalmanFilter(4, 2)
+kalman.transitionMatrix = np.array([[1,0,1,0],
+                                    [0,1,0,1],
+                                    [0,0,1,0],
+                                    [0,0,0,1]], np.float32)
+
+kalman.measurementMatrix = np.array([[1,0,0,0],
+                                      [0,1,0,0]], np.float32)
+
+kalman.processNoiseCov = np.eye(4, dtype=np.float32) * 0.03
+
+ret, frame = cap.read()
+bbox = cv2.selectROI("SELECT OBJECT", frame, False)
+cv2.destroyWindow("SELECT OBJECT")
+
+x, y, w, h = bbox
+
+gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+roi = gray[y:y+h, x:x+w]
+
+template = roi.copy()
+
+kp_ref, des_ref = orb.detectAndCompute(roi, None)
+
+points = cv2.goodFeaturesToTrack(roi, 200, 0.2, 5)
+if points is not None:
+    points[:,0,0] += x
+    points[:,0,1] += y
+
+kalman.statePre = np.array([[x],[y],[0],[0]], np.float32)
+
+lk_params = dict(winSize=(21,21),
+                 maxLevel=3,
+                 criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03))
+
+lost = 0
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    gray2 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # ---------- PREDICT -----
+    pred = kalman.predict()
+    px = int(pred[0,0])
+    py = int(pred[1,0])
+
+    cv2.circle(frame, (px, py), 10, (255,0,0), 2)
+
+    # --------- KLT TRACK ----
+    if points is not None:
+        new_pts, status, _ = cv2.calcOpticalFlowPyrLK(gray, gray2, points, None, **lk_params)
+
+        if new_pts is not None:
+            good = new_pts[status == 1]
+
+            if len(good) > 10:
+                cx, cy = np.mean(good, axis=0).astype(int)
+
+                kalman.correct(np.array([[np.float32(cx)],
+                                         [np.float32(cy)]]))
+
+                cv2.circle(frame, (cx, cy), 10, (0,0,255), -1)
+
+                points = good.reshape(-1,1,2)
+                gray = gray2.copy()
+                lost = 0
+                cv2.imshow("TRACK", frame)
+                if cv2.waitKey(1) == 27:
+                    break
+                continue
+
+        lost += 1
+
+    # ---------- ORB MATCH -----------
+    kp2, des2 = orb.detectAndCompute(gray2, None)
+
+    if des_ref is not None and des2 is not None:
+        matches = bf.match(des_ref, des2)
+        matches = sorted(matches, key=lambda x: x.distance)
+
+        if len(matches) > 35:
+            pts = np.array([kp2[m.trainIdx].pt for m in matches[:50]])
+            cx, cy = np.mean(pts, axis=0).astype(int)
+
+            kalman.correct(np.array([[np.float32(cx)],
+                                     [np.float32(cy)]]))
+
+            points = cv2.goodFeaturesToTrack(gray2, 200, 0.2, 5)
+
+            if points is not None:
+                points[:,0,0] += cx
+                points[:,0,1] += cy
+
+            lost = 0
+
+    # -------------- TEMPLATE FALLBACK ----
+    if lost > 20:
+        res = cv2.matchTemplate(gray2, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+
+        if max_val > 0.55:
+            cx, cy = max_loc
+
+            kalman.correct(np.array([[np.float32(cx)],
+                                     [np.float32(cy)]]))
+
+            points = cv2.goodFeaturesToTrack(gray2, 200, 0.2, 5)
+
+            if points is not None:
+                points[:,0,0] += cx
+                points[:,0,1] += cy
+
+            lost = 0
+
+    # ---------- FULL RESET ------------
+    if lost > 30:
+        bbox = cv2.selectROI("RE-SELECT", frame, False)
+        cv2.destroyWindow("RE-SELECT")
+
+        x, y, w, h = bbox
+        gray = gray2.copy()
+        roi = gray[y:y+h, x:x+w]
+
+        template = roi.copy()
+        kp_ref, des_ref = orb.detectAndCompute(roi, None)
+
+        points = cv2.goodFeaturesToTrack(roi, 200, 0.2, 5)
+
+        if points is not None:
+            points[:,0,0] += x
+            points[:,0,1] += y
+
+        kalman.statePre = np.array([[x],[y],[0],[0]], np.float32)
+        lost = 0
+
+    cv2.imshow("FINAL NO YOLO TRACKER", frame)
+
+    if cv2.waitKey(1) == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()
